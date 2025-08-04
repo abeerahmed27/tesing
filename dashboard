@@ -1,0 +1,244 @@
+suppressPackageStartupMessages(library(dplyr))
+suppressPackageStartupMessages(library(shiny))
+suppressPackageStartupMessages(library(shinydashboard))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(gt))
+suppressPackageStartupMessages(library(gtExtras))
+suppressPackageStartupMessages(library(readr))
+suppressPackageStartupMessages(library(lubridate))
+suppressPackageStartupMessages(library(plotly))
+suppressPackageStartupMessages(library(readxl))
+library(stringr)
+
+ui <- dashboardPage(
+  dashboardHeader(title = "Campaign Dashboard"),
+  dashboardSidebar(
+    sidebarMenu(
+      menuItem("Lead Status Overview", tabName = "lead_status", icon = icon("bar-chart")),
+      menuItem("Cost Per Lead (CPL)", tabName = "cpl", icon = icon("dollar-sign")),
+      dateRangeInput("date_range", 
+                     label = "Select Date Range",
+                     start = "2025-07-28",
+                     end = "2025-07-31",
+                     format = "yyyy-mm-dd")
+    )
+  ),
+  
+  dashboardBody(
+    tabItems(
+      tabItem(tabName = "lead_status",
+              fluidRow(
+                box(
+                  width = 8,
+                  title = "Leads Summary Data",
+                  status = "info",
+                  solidHeader = TRUE,
+                   gt_output(outputId = "SummaryGT")
+                ),
+                box(
+                  width = 9,
+                  title = "Leads by Campaign and Status",
+                  status = "primary",
+                  solidHeader = TRUE,
+                  plotlyOutput("campaignPlot", height = "475px")
+                )
+              )
+      ),
+      
+      tabItem(tabName = "cpl",
+              fluidRow(
+                box(
+                  width = 12,
+                  title = "Cost per Lead (CPL) by Campaign",
+                  status = "warning",
+                  solidHeader = TRUE,
+                  plotlyOutput("cplPlot", height = "500px")
+                )
+              )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  
+  output$SummaryGT <- render_gt({
+    cost <- read_csv("Formee-Ads-Account-Campaigns-28-Jul-2025-1-Aug-2025.csv")
+    colnames(cost) <- c("Reporting Starts", "Reporting Ends", "Campaign Name","Campaign Delivery", 
+                        "Ad set Budget", "Ad set Budget Type","Attribution setting", "Results", 
+                        "Result indicator","Reach", "Impressions","Cost per Results", 
+                        "Amount spent (AUD)"," Ends","Campaign ID")
+    
+    cost$Results <- as.numeric(cost$`Results`)
+    cost$`Amount spent (AUD)` <- as.numeric(cost$`Amount spent (AUD)`)
+    cost$`Campaign Name` <- cost$`Campaign Name` %>%
+      str_replace_all("â€“", "–") %>%              
+      str_squish()  
+    
+    df <- filtered_data()
+    df$`Campaign Name` <- df$`Campaign Name` %>%
+      str_replace_all("â€“", "–") %>%
+      str_squish()
+    
+    summary_by_campaign <- df %>%
+      group_by(`Campaign Name`) %>%
+      
+      summarise(
+        `Leads Contacted` = sum(`Lead Status` != "Lead To Be Contacted"),
+        `Leads Qualified` = sum(`Lead Status` %in% c("Lead Qualified", "Applied To The University","Offer Received","Payment Done","Visa Applied","Visa Granted")),
+        `Offer Received` = sum(`Lead Status` == "Offer Received"),
+        .groups = "drop"
+      )
+    
+    
+    combined_summary <- cost %>%
+      select(`Campaign Name`, Results, `Amount spent (AUD)`) %>%
+      group_by(`Campaign Name`) %>%
+      summarise(
+        `Total Leads` = sum(Results, na.rm = TRUE),
+        `Total Spent (AUD)` = sum(`Amount spent (AUD)`, na.rm = TRUE),
+        .groups = "drop"
+      ) %>%
+      left_join(summary_by_campaign, by = "Campaign Name") %>%
+      mutate(
+        `Cost per Lead (AUD)` = ifelse(`Total Leads` > 0, round(`Total Spent (AUD)` / `Total Leads`, 2), NA)
+      ) %>%
+      select(`Campaign Name`, `Total Leads`, `Leads Contacted`, `Leads Qualified`, `Offer Received`, `Cost per Lead (AUD)`)
+    
+    combined_summary %>%
+      gt() %>%
+      gt_theme_538() %>%
+      tab_header(title = md("**📊 Campaign-wise Lead Summary Metrics**")) %>%
+      fmt_number(columns = c(`Total Leads`, `Leads Contacted`, `Leads Qualified`, `Cost per Lead (AUD)`), decimals = 2)
+  })
+  
+  daily_report_july <- reactive({
+    df <- read.csv("Studentleads (11).csv")
+    print(head(df, n= 10))
+    
+    print(colnames(df))
+    colnames(df) <- c("Full Names", "Phone Number", "Email Address", "Country", "Source", 
+                      "Lead Status", "Study Destination", "Type of Course", "Field of Education", 
+                      "When would you like to study", "When Should Our Team Contact you", "WeChatID", 
+                      "Admin Status", "Reason for Lost", "Reason for Not Qualified", "Date of Birth", 
+                      "Number Status", "Unread Messages", "Preferred Funding Type", "Next Follow up Date", 
+                      "Yearly Budget", "Current Occupation", "Yearly Budget in Ruppees", "Campaign ID", 
+                      "Campaign Name", "Facebook Lead ID", "Assigned To", "Modified Time", 
+                      "Created Time", "Description")
+    
+    print(colnames(df))
+    df$`Created Time` <- gsub("-", "/", df$`Created Time`)
+    
+    df$`Created_Time` <- as.POSIXct(df$`Created Time`, format = "%d/%m/%Y %H:%M")
+    print(df)
+    
+    
+    
+  })
+  
+  
+  filtered_data <- reactive({
+    req(input$date_range)
+    df <- daily_report_july()
+    
+    df <- df %>%
+      mutate(
+        `Lead Status` = str_trim(`Lead Status`),
+        `Lead Status` = str_to_title(`Lead Status`)
+      ) %>%
+      filter(
+        Created_Time >= as.POSIXct(input$date_range[1]) &
+          Created_Time <= as.POSIXct(input$date_range[2])
+      )
+    print("Unique Lead Status after cleaning:")
+    print(unique(df$`Lead Status`))
+    df
+    
+  })
+  
+  
+  output$campaignPlot <- renderPlotly({
+    custom_colors <- c(
+      "Lead To Be Contacted " = "#98D2EB",
+      "Lead Qualified" = "#ff7f0e",
+      "Not Qualified" = "#d62728",
+      "First Attempt" = "#98D2EB"
+    )
+    
+    plot_data <- filtered_data() %>%
+      filter(`Lead Status` %in% c("First Attempt", "Lead Qualified", "Not Qualified","Lead To Be Contacted ")) %>%
+      group_by(`Campaign ID`, `Campaign Name`, `Lead Status`) %>%
+      summarise(Count = n(), .groups = 'drop')
+    
+    
+    plot_ly(
+      data = plot_data,
+      x = ~`Campaign ID`,
+      y = ~Count,
+      color = ~`Lead Status`,
+      colors = custom_colors,
+      type = 'bar',
+      text = ~paste("Campaign:",  `Campaign Name`, "<br>Count:", Count),
+      hoverinfo = 'text',
+      textposition = 'auto'
+    ) %>%
+      layout(
+        title = "Lead Status by Campaign",
+        xaxis = list(title = "Campaign ID"),
+        yaxis = list(title = "Number of Leads"),
+        barmode = 'group',
+        bargap = 0.1,
+        bargroupgap = 0.05,
+        legend = list(title = list(text = "Lead Status"))
+      )
+  })
+  
+  
+  # CPL Plot
+  output$cplPlot <- renderPlotly({
+    
+    
+    cpl <- cost %>%
+      mutate(
+        `Amount spent (AUD)` = as.numeric(`Amount spent (AUD)`),
+        Results = as.numeric(Results),
+        Cost_per_Lead = ifelse(Results > 0,
+                               round(`Amount spent (AUD)` / Results, 2),
+                               NA)
+      )
+    
+    cpl_data <- cpl %>%
+      filter(!is.na(Cost_per_Lead)) %>%
+      mutate(
+        Short_Name = stringr::str_trunc(`Campaign Name`, width = 25, side = "right")
+      )
+    
+    plot_ly(
+      data = cpl_data,
+      x = ~Short_Name,
+      y = ~Cost_per_Lead,
+      type = 'bar',
+      text = ~paste0(
+        "<b>Campaign:</b> ", `Campaign Name`,
+        "<br><b>Results:</b> ", Results,
+        "<br><b>Amount Spent:</b> $", `Amount spent (AUD)`,
+        "<br><b>CPL:</b> $", Cost_per_Lead
+      ),
+      hoverinfo = 'text',
+      marker = list(
+        color = 'rgba(178,177,207)',
+        line = list(color = 'rgba(178,177,207)', width = 1.5)
+      )
+    ) %>%
+      layout(
+        title = "Cost per Lead (CPL) by Campaign",
+        xaxis = list(title = "Campaign", tickangle = 0),
+        yaxis = list(title = "Cost per Lead (AUD)"),
+        margin = list(b = 100)
+      )
+  })
+  
+  
+  
+}
+shinyApp(ui, server)
